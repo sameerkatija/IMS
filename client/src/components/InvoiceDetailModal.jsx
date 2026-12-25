@@ -1,20 +1,21 @@
 import React, { useState, useEffect } from "react";
 import api from "../services/api";
 import { Printer, X, AlertTriangle } from "lucide-react";
-import { formatCurrency, formatCurrencyNoDecimals } from "../utils/format";
+import { formatCurrency, formatCurrencyNoDecimals, getLocalDateString } from "../utils/format";
 
-// Helper: extract clean note from JSON string if description was packed
+// Helper: extract clean note from JSON string if description was packed, and hide [Corrected: ...] tags on print
 const extractCleanNote = (desc) => {
   if (!desc) return "";
+  let text = desc;
   if (typeof desc === "string" && desc.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(desc);
       if (parsed && typeof parsed === "object" && "itemDiscounts" in parsed) {
-        return parsed.note || "";
+        text = parsed.note || "";
       }
     } catch {}
   }
-  return desc;
+  return String(text).replace(/\s*\[Corrected:[^\]]*\]/gi, "").trim();
 };
 
 const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null }) => {
@@ -169,11 +170,6 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                       Salesman: <span className="font-bold capitalize">{invoice.salesman.name}</span>
                     </p>
                   )}
-                  {invoice.createdBy && (
-                    <p>
-                      Operator: <span className="font-bold capitalize">{invoice.createdBy.name}</span>
-                    </p>
-                  )}
                   <p>
                     Type: <span className="font-bold">{invoice.saleType}</span>
                   </p>
@@ -256,12 +252,7 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                   )}
                 </div>
 
-                <hr className="border-dashed border-slate-300 dark:border-slate-700 print:border-black" />
-
-                <div className="text-center text-[9px] italic mt-2">
-                  <p>Thank you for shopping with us!</p>
-                  <p>Powered by Sameer Distributors</p>
-                </div>
+                <hr className="border-dashed border-slate-300 dark:border-slate-700 print:border-black mt-3" />
               </div>
             ) : (
               <div className="print-area text-slate-900 dark:text-slate-100 font-sans" style={{ fontSize: "12px" }}>
@@ -284,16 +275,11 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                     <strong>Invoice No:</strong> {invoice.invoiceNo} {invoice.documentStatus === "DRAFT" ? "(DRAFT)" : ""}
                   </p>
                   <p style={{ margin: "0" }}>
-                    <strong>Date:</strong> {new Date(invoice.invoiceDate).toISOString().split("T")[0]}
+                    <strong>Date:</strong> {getLocalDateString(invoice.invoiceDate)}
                   </p>
                   {invoice.salesman && (
                     <p style={{ margin: "0" }}>
                       <strong>Booker:</strong> {invoice.salesman.name.toUpperCase()}
-                    </p>
-                  )}
-                  {invoice.createdBy && (
-                    <p style={{ margin: "0" }}>
-                      <strong>Operator:</strong> {invoice.createdBy.name.toUpperCase()}
                     </p>
                   )}
                   <p style={{ margin: "0" }}>
@@ -310,9 +296,25 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                 {(() => {
                   const itemsWithDiscountInfo = (invoice.items || []).map((item) => {
                     const tpRate = Number(item.unitPrice);
-                    const lineTotal = tpRate * item.quantity;
-                    const discAmt = Math.max(0, lineTotal - Number(item.totalPrice));
-                    const netRate = item.quantity > 0 ? Number(item.totalPrice) / item.quantity : tpRate;
+                    const qty = Number(item.quantity) || 0;
+                    const lineTotal = tpRate * qty;
+
+                    // Compute item's own discount (never distorted by invoice-level Extra Disc)
+                    let discAmt = 0;
+                    if (item.discountAmount !== undefined && item.discountAmount !== null && Number(item.discountAmount) > 0) {
+                      discAmt = Math.round(Number(item.discountAmount) * 100) / 100;
+                    } else if (item.discountType === "%" && Number(item.discountValue) > 0) {
+                      discAmt = Math.round(((lineTotal * Number(item.discountValue)) / 100) * 100) / 100;
+                    } else if (item.discountType === "PER_PIECE" && Number(item.discountValue) > 0) {
+                      discAmt = Math.round((qty * Number(item.discountValue)) * 100) / 100;
+                    } else if (item.discountType === "PKR" && Number(item.discountValue) > 0) {
+                      discAmt = Math.round(Number(item.discountValue) * 100) / 100;
+                    } else {
+                      discAmt = Math.max(0, Math.round((lineTotal - Number(item.totalPrice)) * 100) / 100);
+                    }
+
+                    const discTotal = Math.max(0, Math.round((lineTotal - discAmt) * 100) / 100);
+                    const netRate = qty > 0 ? Math.round((discTotal / qty) * 100) / 100 : tpRate;
 
                     let isPercentDiscount = false;
                     let discPctDisplay = "";
@@ -338,6 +340,7 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                       tpRate,
                       lineTotal,
                       discAmt,
+                      discTotal,
                       netRate,
                       isPercentDiscount,
                       discPctDisplay,
@@ -351,10 +354,13 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                       <thead>
                         <tr className="bg-slate-100 dark:bg-slate-800 border-t border-b border-slate-900 dark:border-slate-200 print:border-black">
                           <th style={{ padding: "5px 6px", textAlign: "left", fontWeight: "700" }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">
-                            #
+                            Product ID
                           </th>
                           <th style={{ padding: "5px 6px", textAlign: "left", fontWeight: "700" }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">
                             Item
+                          </th>
+                          <th style={{ padding: "5px 6px", textAlign: "right", fontWeight: "700" }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">
+                            Qty
                           </th>
                           <th style={{ padding: "5px 6px", textAlign: "right", fontWeight: "700" }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">
                             TP Rate
@@ -371,9 +377,9 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                             Net Rate
                           </th>
                           <th style={{ padding: "5px 6px", textAlign: "right", fontWeight: "700" }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">
-                            Qty
+                            Total
                           </th>
-                          <th style={{ padding: "5px 6px", textAlign: "right", fontWeight: "700" }}>Total</th>
+                          <th style={{ padding: "5px 6px", textAlign: "right", fontWeight: "700" }}>Disc Total</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -385,6 +391,9 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                             <td style={{ padding: "5px 6px", textTransform: "uppercase", fontWeight: "500" }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">
                               {item.product?.name}
                               {item.product?.size ? ` (${item.product.size})` : ""}
+                            </td>
+                            <td style={{ padding: "5px 6px", textAlign: "right", fontWeight: "600" }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">
+                              {item.quantity}
                             </td>
                             <td style={{ padding: "5px 6px", textAlign: "right" }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">
                               {formatCurrency(item.tpRate)}
@@ -401,9 +410,9 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                               {formatCurrency(item.netRate)}
                             </td>
                             <td style={{ padding: "5px 6px", textAlign: "right", fontWeight: "600" }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">
-                              {item.quantity}
+                              {formatCurrency(item.lineTotal)}
                             </td>
-                            <td style={{ padding: "5px 6px", textAlign: "right", fontWeight: "700" }}>{formatCurrency(item.lineTotal)}</td>
+                            <td style={{ padding: "5px 6px", textAlign: "right", fontWeight: "700" }}>{formatCurrency(item.discTotal)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -418,12 +427,26 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                       <span>Items Subtotal:</span>
                       <span style={{ fontWeight: "700" }}>PKR {formatCurrency(Number(invoice.subtotal))}</span>
                     </div>
-                    {Number(invoice.discount) > 0 && (
-                      <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
-                        <span>Invoice Discount:</span>
-                        <span style={{ fontWeight: "600" }}>PKR {formatCurrency(Number(invoice.discount || 0))}</span>
-                      </div>
-                    )}
+                    {Number(invoice.discount) > 0 && (() => {
+                      const extraDisc = Number(invoice.headerDiscount || 0);
+                      const itemDiscTotal = Math.max(0, Math.round((Number(invoice.discount) - extraDisc) * 100) / 100);
+                      return (
+                        <>
+                          {itemDiscTotal > 0 && (
+                            <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
+                              <span>{extraDisc > 0 ? "Item Discounts:" : "Invoice Discount:"}</span>
+                              <span style={{ fontWeight: "600" }}>PKR {formatCurrency(itemDiscTotal)}</span>
+                            </div>
+                          )}
+                          {extraDisc > 0 && (
+                            <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
+                              <span>Additional Discount:</span>
+                              <span style={{ fontWeight: "600" }}>PKR {formatCurrency(extraDisc)}</span>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                     {Number(invoice.transportDiscount) > 0 ? (
                       <>
                         <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0" }}>
@@ -500,9 +523,7 @@ const InvoiceDetailModal = ({ isOpen, onClose, invoiceId, initialInvoice = null 
                   </div>
                 ) : null}
 
-                <div className="border-t border-dashed border-slate-300 dark:border-slate-700 print:border-slate-300 text-slate-400" style={{ textAlign: "center", marginTop: "16px", fontSize: "10px", paddingTop: "8px" }}>
-                  Thank you for your business! | Sameer Distributors | 03342320521
-                </div>
+                <div className="border-t border-dashed border-slate-300 dark:border-slate-700 print:border-slate-300" style={{ marginTop: "16px" }} />
               </div>
             )}
           </>

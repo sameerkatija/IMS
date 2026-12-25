@@ -110,6 +110,104 @@ async function updateInvoice(req, res) {
 }
 
 /**
+ * OPTION A: Admin edit for a POSTED invoice.
+ */
+async function adminEditInvoice(req, res) {
+  try {
+    const id = Number(req.params.id);
+    if (isNaN(id)) {
+      return res.status(400).json({
+        type: "error",
+        message: "Invalid invoice ID.",
+      });
+    }
+
+    const {
+      customerId,
+      salesmanId,
+      saleType,
+      invoiceDate,
+      discount,
+      transportDiscount,
+      paidAmount,
+      creditApplied,
+      description,
+      items,
+      secretKey,
+      editReason,
+    } = req.body;
+    const createdById = req.user.id;
+
+    const invoice = await invoiceModel.adminEditInvoice(
+      id,
+      {
+        customerId,
+        salesmanId,
+        saleType,
+        invoiceDate,
+        discount,
+        transportDiscount: transportDiscount !== undefined ? Number(transportDiscount) : 0,
+        paidAmount,
+        creditApplied,
+        description,
+        items,
+        secretKey,
+        editReason,
+      },
+      createdById
+    );
+
+    return res.status(200).json({
+      type: "success",
+      message: `Invoice ${invoice.invoiceNo} corrected successfully.`,
+      data: invoice,
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(err.statusCode || 500).json({
+      type: "error",
+      message: err.message || "Failed to edit confirmed invoice.",
+    });
+  }
+}
+
+/**
+ * OPTION B: Void / Cancel a POSTED invoice.
+ */
+async function voidInvoice(req, res) {
+  try {
+    const id = Number(req.params.id);
+    if (isNaN(id)) {
+      return res.status(400).json({
+        type: "error",
+        message: "Invalid invoice ID.",
+      });
+    }
+
+    const { secretKey, reason } = req.body;
+    const createdById = req.user.id;
+
+    const invoice = await invoiceModel.voidInvoice(
+      id,
+      { secretKey, reason },
+      createdById
+    );
+
+    return res.status(200).json({
+      type: "success",
+      message: `Invoice ${invoice.invoiceNo} voided successfully. Stock restored and ledger updated.`,
+      data: invoice,
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(err.statusCode || 500).json({
+      type: "error",
+      message: err.message || "Failed to void invoice.",
+    });
+  }
+}
+
+/**
  * Confirms a DRAFT invoice and makes it immutable.
  */
 async function confirmInvoice(req, res) {
@@ -295,6 +393,8 @@ async function getInvoiceById(req, res) {
 module.exports = {
   createInvoice,
   updateInvoice,
+  adminEditInvoice,
+  voidInvoice,
   confirmInvoice,
   deleteDraftInvoice,
   listInvoices,

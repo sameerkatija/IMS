@@ -5,7 +5,7 @@ import { BarChart3, Calendar, FileText, Printer, AlertTriangle, ArrowRight, Arro
 import Toast from "../components/Toast";
 import InvoiceDetailModal from "../components/InvoiceDetailModal";
 import { ResponsiveContainer, PieChart, Pie, Cell, Tooltip, Legend, BarChart, Bar, XAxis, YAxis, CartesianGrid } from "recharts";
-import { formatCurrency, formatCurrencyNoDecimals } from "../utils/format";
+import { formatCurrency, formatCurrencyNoDecimals, getLocalDateString, getLocalMonthString } from "../utils/format";
 
 const CHART_COLORS = ["#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#3b82f6", "#14b8a6"];
 
@@ -22,10 +22,10 @@ const Reports = () => {
 
   // Summary State (defaults to today)
   const [summaryMode, setSummaryMode] = useState("today"); // "today" | "yesterday" | "custom-date" | "custom-range" | "monthly" | "yearly"
-  const [summarySingleDate, setSummarySingleDate] = useState(() => new Date().toISOString().substring(0, 10));
-  const [summaryFromDate, setSummaryFromDate] = useState(() => new Date().toISOString().substring(0, 10));
-  const [summaryToDate, setSummaryToDate] = useState(() => new Date().toISOString().substring(0, 10));
-  const [summaryMonth, setSummaryMonth] = useState(() => new Date().toISOString().substring(0, 7));
+  const [summarySingleDate, setSummarySingleDate] = useState(() => getLocalDateString());
+  const [summaryFromDate, setSummaryFromDate] = useState(() => getLocalDateString());
+  const [summaryToDate, setSummaryToDate] = useState(() => getLocalDateString());
+  const [summaryMonth, setSummaryMonth] = useState(() => getLocalMonthString());
   const [summaryYear, setSummaryYear] = useState(() => new Date().getFullYear().toString());
   const [summaryData, setSummaryData] = useState(null);
   const [summaryProductSearch, setSummaryProductSearch] = useState("");
@@ -35,9 +35,9 @@ const Reports = () => {
   const [fromDate, setFromDate] = useState(() => {
     const d = new Date();
     // Default to 1st of current month
-    return new Date(d.getFullYear(), d.getMonth(), 1).toISOString().substring(0, 10);
+    return getLocalDateString(new Date(d.getFullYear(), d.getMonth(), 1));
   });
-  const [toDate, setToDate] = useState(new Date().toISOString().substring(0, 10));
+  const [toDate, setToDate] = useState(() => getLocalDateString());
 
   // Financial Data
   const [profitData, setProfitData] = useState(0);
@@ -67,14 +67,14 @@ const Reports = () => {
   const loadSummaryReport = async (overrideMode, overrides = {}) => {
     const mode = overrideMode || summaryMode;
     let url = "/api/report/summary";
-    const todayStr = new Date().toISOString().substring(0, 10);
+    const todayStr = getLocalDateString();
 
     if (mode === "today") {
       url += `?date=${todayStr}`;
     } else if (mode === "yesterday") {
       const y = new Date();
       y.setDate(y.getDate() - 1);
-      const yStr = y.toISOString().substring(0, 10);
+      const yStr = getLocalDateString(y);
       url += `?date=${yStr}`;
     } else if (mode === "custom-date") {
       const d = overrides.date !== undefined ? overrides.date : summarySingleDate;
@@ -85,7 +85,7 @@ const Reports = () => {
       url += `?from=${f || todayStr}&to=${t || todayStr}`;
     } else if (mode === "monthly") {
       const mStr = overrides.month !== undefined ? overrides.month : summaryMonth;
-      const [y, m] = (mStr || todayStr.substring(0, 7)).split("-").map(Number);
+      const [y, m] = (mStr || getLocalMonthString()).split("-").map(Number);
       const lastDay = new Date(y, m, 0).getDate();
       const f = `${mStr}-01`;
       const t = `${mStr}-${String(lastDay).padStart(2, "0")}`;
@@ -530,7 +530,7 @@ const Reports = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        const m = new Date().toISOString().substring(0, 7);
+                        const m = getLocalMonthString();
                         setSummaryMonth(m);
                         loadSummaryReport("monthly", { month: m });
                       }}
@@ -543,7 +543,7 @@ const Reports = () => {
                       onClick={() => {
                         const d = new Date();
                         d.setMonth(d.getMonth() - 1);
-                        const m = d.toISOString().substring(0, 7);
+                        const m = getLocalMonthString(d);
                         setSummaryMonth(m);
                         loadSummaryReport("monthly", { month: m });
                       }}
@@ -1185,8 +1185,8 @@ const Reports = () => {
                     label: "This Month",
                     fn: () => {
                       const d = new Date();
-                      setFromDate(new Date(d.getFullYear(), d.getMonth(), 1).toISOString().substring(0, 10));
-                      setToDate(new Date().toISOString().substring(0, 10));
+                      setFromDate(getLocalDateString(new Date(d.getFullYear(), d.getMonth(), 1)));
+                      setToDate(getLocalDateString());
                     }
                   },
                   {
@@ -1195,23 +1195,23 @@ const Reports = () => {
                       const d = new Date();
                       const first = new Date(d.getFullYear(), d.getMonth() - 1, 1);
                       const last = new Date(d.getFullYear(), d.getMonth(), 0);
-                      setFromDate(first.toISOString().substring(0, 10));
-                      setToDate(last.toISOString().substring(0, 10));
+                      setFromDate(getLocalDateString(first));
+                      setToDate(getLocalDateString(last));
                     }
                   },
                   {
                     label: "This Year",
                     fn: () => {
                       const d = new Date();
-                      setFromDate(new Date(d.getFullYear(), 0, 1).toISOString().substring(0, 10));
-                      setToDate(new Date().toISOString().substring(0, 10));
+                      setFromDate(getLocalDateString(new Date(d.getFullYear(), 0, 1)));
+                      setToDate(getLocalDateString());
                     }
                   },
                   {
                     label: "All Time",
                     fn: () => {
                       setFromDate("2000-01-01");
-                      setToDate(new Date().toISOString().substring(0, 10));
+                      setToDate(getLocalDateString());
                     }
                   },
                 ].map(({ label, fn }) => (

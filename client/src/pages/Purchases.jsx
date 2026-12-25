@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import api from "../services/api";
 import { ShoppingCart, Plus, Search, FileText, Printer, Trash2, Eye, Calendar } from "lucide-react";
 import Toast from "../components/Toast";
-import { formatCurrency, formatCurrencyNoDecimals } from "../utils/format";
+import { formatCurrency, formatCurrencyNoDecimals, getLocalDateString } from "../utils/format";
 
 const Purchases = () => {
   const [purchases, setPurchases] = useState([]);
@@ -810,7 +810,7 @@ const Purchases = () => {
               {/* ===== PURCHASE META ===== */}
               <div style={{ marginBottom: '12px', lineHeight: '1.8' }}>
                 <p style={{ margin: '0' }}><strong>Purchase No:</strong> {selectedPurchase.purchaseNo}</p>
-                <p style={{ margin: '0' }}><strong>Date:</strong> {new Date(selectedPurchase.purchaseDate).toISOString().split('T')[0]}</p>
+                <p style={{ margin: '0' }}><strong>Date:</strong> {getLocalDateString(selectedPurchase.purchaseDate)}</p>
                 <p style={{ margin: '0' }}><strong>Supplier:</strong> {selectedPurchase.supplier?.name.toUpperCase()}</p>
                 {selectedPurchase.supplier?.phone && (
                   <p style={{ margin: '0' }}><strong>Phone:</strong> {selectedPurchase.supplier.phone}</p>

@@ -138,31 +138,24 @@ async function validateInvoiceData(tx, { customerId, salesmanId, saleType, disco
   }
 
   const validatedItems = [];
-  let allocatedDiscountSum = 0;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const product = productsMap[item.productId];
     const unitPrice = item.unitPrice !== undefined && item.unitPrice !== null ? item.unitPrice : Number(product.sellingPrice);
-    const itemDiscount = Number(item.discount || 0);
+    const itemDiscount = Math.round(Math.max(0, Number(item.discount || 0)) * 100) / 100;
     const itemSubtotal = item.quantity * unitPrice;
 
-    let proportionalHeaderDiscountShare = 0;
-    if (subtotal > 0 && discount > 0) {
-      if (i === items.length - 1) {
-        proportionalHeaderDiscountShare = Math.round((discount - allocatedDiscountSum) * 100) / 100;
-      } else {
-        proportionalHeaderDiscountShare = Math.round(((itemSubtotal / subtotal) * discount) * 100) / 100;
-        allocatedDiscountSum += proportionalHeaderDiscountShare;
-      }
-    }
-
-    const itemTotalPrice = Math.round((itemSubtotal - itemDiscount - proportionalHeaderDiscountShare) * 100) / 100;
+    // Item totalPrice reflects strictly this item's own discount (never reduced by invoice-level Extra Disc)
+    const itemTotalPrice = Math.round((itemSubtotal - itemDiscount) * 100) / 100;
 
     validatedItems.push({
       productId: item.productId,
       quantity: item.quantity,
       unitPrice,
       costPriceAtSale: Number(product.weightedAvgCost),
+      discountType: item.discountType || null,
+      discountValue: item.discountValue !== undefined && item.discountValue !== null ? Number(item.discountValue) : 0,
+      discountAmount: itemDiscount,
       totalPrice: itemTotalPrice,
       product,
     });
@@ -193,6 +186,8 @@ async function validateInvoiceData(tx, { customerId, salesmanId, saleType, disco
 
   return {
     subtotal,
+    headerDiscount: Number(discount || 0),
+    totalItemDiscounts,
     finalDiscount,
     total,
     transportDiscount,
@@ -427,36 +422,72 @@ function packDescription(userDescription, items) {
   });
 }
 
-// Helper: unpack item discount metadata from invoice description
+// Helper: unpack item discount metadata (prefers real DB columns, falls back to legacy description JSON)
 function unpackInvoiceData(invoice) {
   if (!invoice) return invoice;
   let note = invoice.description;
-  const itemDiscountsMap = {};
+  const legacyItemDiscountsMap = {};
 
-  if (invoice.description) {
+  if (invoice.description && typeof invoice.description === "string" && invoice.description.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(invoice.description);
       if (parsed && typeof parsed === "object" && Array.isArray(parsed.itemDiscounts)) {
         note = parsed.note || null;
         parsed.itemDiscounts.forEach((d) => {
-          itemDiscountsMap[d.productId] = d;
+          legacyItemDiscountsMap[d.productId] = d;
         });
       }
     } catch {}
   }
 
+  let computedItemDiscSum = 0;
   const items = (invoice.items || []).map((item) => {
-    const meta = itemDiscountsMap[item.productId];
+    const legacy = legacyItemDiscountsMap[item.productId];
+    const discountType = item.discountType || (legacy ? legacy.discountType : undefined);
+    const hasColValue = item.discountValue !== null && item.discountValue !== undefined && Number(item.discountValue) > 0;
+    const discountValue = hasColValue
+      ? Number(item.discountValue)
+      : (legacy && legacy.discountValue !== undefined ? Number(legacy.discountValue) : undefined);
+
+    const qty = Number(item.quantity || 0);
+    const unitP = Number(item.unitPrice || 0);
+    const lineGross = qty * unitP;
+
+    let discountAmount = item.discountAmount !== null && item.discountAmount !== undefined
+      ? Number(item.discountAmount)
+      : 0;
+
+    if (discountAmount === 0 && legacy) {
+      if (discountType === "%" && discountValue > 0) {
+        discountAmount = Math.round(((lineGross * discountValue) / 100) * 100) / 100;
+      } else if (discountType === "PER_PIECE" && discountValue > 0) {
+        discountAmount = Math.round((qty * discountValue) * 100) / 100;
+      } else if (discountType === "PKR" && discountValue > 0) {
+        discountAmount = Math.round(discountValue * 100) / 100;
+      }
+    }
+
+    computedItemDiscSum += discountAmount;
+
     return {
       ...item,
-      discountType: meta ? meta.discountType : undefined,
-      discountValue: meta ? meta.discountValue : undefined,
+      discountType,
+      discountValue,
+      discountAmount,
     };
   });
+
+  const colHeaderDiscount = invoice.headerDiscount !== null && invoice.headerDiscount !== undefined
+    ? Number(invoice.headerDiscount)
+    : 0;
+  const headerDiscount = colHeaderDiscount > 0
+    ? colHeaderDiscount
+    : Math.max(0, Math.round((Number(invoice.discount || 0) - computedItemDiscSum) * 100) / 100);
 
   return {
     ...invoice,
     description: note,
+    headerDiscount,
     items,
   };
 }
@@ -485,6 +516,7 @@ async function createInvoice({
 
     const {
       subtotal,
+      headerDiscount,
       finalDiscount,
       total,
       netPayable,
@@ -527,6 +559,7 @@ async function createInvoice({
         invoiceDate: postingDate,
         subtotal,
         discount: finalDiscount,
+        headerDiscount,
         transportDiscount,
         total,
         paidAmount,
@@ -534,7 +567,7 @@ async function createInvoice({
         balanceDue,
         status,
         documentStatus,
-        description: packDescription(description, items),
+        description: extractUserNote(description) || null,
         createdById,
       },
     });
@@ -548,6 +581,9 @@ async function createInvoice({
           quantity: item.quantity,
           unitPrice: item.unitPrice,
           costPriceAtSale: item.costPriceAtSale,
+          discountType: item.discountType,
+          discountValue: item.discountValue,
+          discountAmount: item.discountAmount,
           totalPrice: item.totalPrice,
         },
       });
@@ -612,6 +648,7 @@ async function updateInvoice(id, {
 
     const {
       subtotal,
+      headerDiscount,
       finalDiscount,
       total,
       netPayable,
@@ -655,6 +692,7 @@ async function updateInvoice(id, {
         invoiceDate: postingDate,
         subtotal,
         discount: finalDiscount,
+        headerDiscount,
         transportDiscount,
         total,
         paidAmount,
@@ -663,8 +701,8 @@ async function updateInvoice(id, {
         status,
         documentStatus: documentStatus || "DRAFT",
         description: description !== undefined
-          ? packDescription(description, items)
-          : (items ? packDescription(existing.description, items) : existing.description),
+          ? (extractUserNote(description) || null)
+          : (extractUserNote(existing.description) || null),
       },
     });
 
@@ -677,6 +715,9 @@ async function updateInvoice(id, {
           quantity: item.quantity,
           unitPrice: item.unitPrice,
           costPriceAtSale: item.costPriceAtSale,
+          discountType: item.discountType,
+          discountValue: item.discountValue,
+          discountAmount: item.discountAmount,
           totalPrice: item.totalPrice,
         },
       });
@@ -812,6 +853,544 @@ async function deleteDraftInvoice(id) {
 }
 
 /**
+ * OPTION A: Admin Invoice Correction / Edit for POSTED invoices.
+ * Requires supervisor secret key.
+ * Atomically adjusts stock, replaces line items, recalculates totals,
+ * posts ledger adjustment for the delta, and refreshes GL entries.
+ */
+async function adminEditInvoice(id, {
+  customerId,
+  salesmanId,
+  saleType,
+  invoiceDate,
+  discount,
+  transportDiscount,
+  paidAmount,
+  creditApplied,
+  description,
+  items,
+  secretKey,
+  editReason,
+}, createdById) {
+  const env = require("../config/env");
+  if (secretKey !== env.registrationSecret && secretKey !== env.superAdminKey) {
+    const error = new Error("Invalid authorization secret key.");
+    error.statusCode = 403;
+    throw error;
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.invoice.findUnique({
+      where: { id: Number(id) },
+      include: { items: true, salesReturns: true },
+    });
+
+    if (!existing) {
+      const error = new Error("Invoice not found.");
+      error.statusCode = 404;
+      throw error;
+    }
+
+    if (existing.documentStatus === "VOIDED") {
+      const error = new Error("Cannot edit a VOIDED invoice.");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    if ((existing.salesReturns || []).length > 0 || Number(existing.returnedAmount || 0) > 0) {
+      const error = new Error("Cannot edit an invoice with recorded sales returns.");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const postingDate = invoiceDate ? new Date(invoiceDate) : existing.invoiceDate;
+    await systemModel.verifyPeriodNotClosed(postingDate, tx);
+
+    const finalCustomerId = customerId !== undefined ? customerId : existing.customerId;
+    const finalSalesmanId = salesmanId !== undefined ? salesmanId : existing.salesmanId;
+    const finalSaleType = saleType || existing.saleType;
+
+    // Validate new data & line items
+    const {
+      subtotal,
+      headerDiscount,
+      finalDiscount,
+      total,
+      netPayable,
+      balanceDue,
+      status,
+      validatedItems,
+    } = await validateInvoiceData(tx, {
+      customerId: finalCustomerId,
+      salesmanId: finalSalesmanId,
+      saleType: finalSaleType,
+      discount,
+      transportDiscount,
+      paidAmount: paidAmount !== undefined ? paidAmount : existing.paidAmount,
+      creditApplied: creditApplied !== undefined ? creditApplied : existing.creditApplied,
+      documentStatus: "POSTED",
+      items,
+    });
+
+    // 1 & 2. Delta-based Stock & FIFO Cost Layer Adjustments
+    const oldItemsMap = new Map();
+    for (const oldItem of existing.items) {
+      oldItemsMap.set(oldItem.productId, oldItem);
+    }
+    const newProductIds = new Set(validatedItems.map((it) => it.productId));
+
+    // A) Restore removed items completely (stock + FIFO)
+    for (const oldItem of existing.items) {
+      if (!newProductIds.has(oldItem.productId)) {
+        await stockModel.adjustStock(
+          {
+            productId: oldItem.productId,
+            quantity: oldItem.quantity,
+            type: "IN",
+            referenceType: "INVOICE",
+            referenceId: existing.id,
+            description: `Removed item restored - Admin Edit on Invoice ${existing.invoiceNo}`,
+            createdById,
+          },
+          tx
+        );
+
+        await fifoCostModel.restoreFIFOCost(
+          {
+            productId: oldItem.productId,
+            quantity: oldItem.quantity,
+            unitCost: oldItem.costPriceAtSale,
+            receivedDate: new Date(),
+          },
+          tx
+        );
+      }
+    }
+
+    // B) Process unchanged, modified, and newly added items using exact delta
+    let totalFIFOCogs = 0;
+    for (const newItem of validatedItems) {
+      const oldItem = oldItemsMap.get(newItem.productId);
+
+      if (!oldItem) {
+        // Newly added item: deduct full newQty
+        const currentProduct = await tx.product.findUnique({ where: { id: newItem.productId } });
+        if (!currentProduct || currentProduct.stockQuantity < newItem.quantity) {
+          const avail = currentProduct ? currentProduct.stockQuantity : 0;
+          const error = new Error(`Insufficient stock for ${currentProduct ? currentProduct.name : 'product'}. Available: ${avail} pcs, Requested: ${newItem.quantity} pcs.`);
+          error.statusCode = 400;
+          throw error;
+        }
+
+        await stockModel.adjustStock(
+          {
+            productId: newItem.productId,
+            quantity: newItem.quantity,
+            type: "OUT",
+            referenceType: "INVOICE",
+            referenceId: existing.id,
+            description: `Invoice ${existing.invoiceNo} (Added item)`,
+            createdById,
+          },
+          tx
+        );
+
+        const fifoResult = await fifoCostModel.consumeFIFOCost(
+          { productId: newItem.productId, quantity: newItem.quantity },
+          tx
+        );
+        newItem.costPriceAtSale = fifoResult.effectiveUnitCostAtSale;
+        totalFIFOCogs += fifoResult.totalCOGS;
+      } else {
+        const oldQty = Number(oldItem.quantity);
+        const newQty = Number(newItem.quantity);
+        const oldCost = Number(oldItem.costPriceAtSale || 0);
+        const delta = newQty - oldQty;
+
+        if (delta === 0) {
+          // Quantity unchanged: zero stock movements, zero FIFO changes
+          newItem.costPriceAtSale = oldCost;
+          totalFIFOCogs += oldQty * oldCost;
+        } else if (delta > 0) {
+          // Quantity increased: deduct only the positive delta
+          const currentProduct = await tx.product.findUnique({ where: { id: newItem.productId } });
+          if (!currentProduct || currentProduct.stockQuantity < delta) {
+            const avail = currentProduct ? currentProduct.stockQuantity : 0;
+            const error = new Error(`Insufficient stock for ${currentProduct ? currentProduct.name : 'product'}. Available: ${avail} pcs, Additional needed: ${delta} pcs.`);
+            error.statusCode = 400;
+            throw error;
+          }
+
+          await stockModel.adjustStock(
+            {
+              productId: newItem.productId,
+              quantity: delta,
+              type: "OUT",
+              referenceType: "INVOICE",
+              referenceId: existing.id,
+              description: `Invoice ${existing.invoiceNo} (Qty adjusted +${delta})`,
+              createdById,
+            },
+            tx
+          );
+
+          const fifoResult = await fifoCostModel.consumeFIFOCost(
+            { productId: newItem.productId, quantity: delta },
+            tx
+          );
+          const blendedCOGS = (oldQty * oldCost) + fifoResult.totalCOGS;
+          newItem.costPriceAtSale = Math.round((blendedCOGS / newQty) * 10000) / 10000;
+          totalFIFOCogs += blendedCOGS;
+        } else {
+          // Quantity decreased: restore only the freed quantity
+          const reduceQty = Math.abs(delta);
+          await stockModel.adjustStock(
+            {
+              productId: newItem.productId,
+              quantity: reduceQty,
+              type: "IN",
+              referenceType: "INVOICE",
+              referenceId: existing.id,
+              description: `Invoice ${existing.invoiceNo} (Qty adjusted -${reduceQty})`,
+              createdById,
+            },
+            tx
+          );
+
+          await fifoCostModel.restoreFIFOCost(
+            {
+              productId: newItem.productId,
+              quantity: reduceQty,
+              unitCost: oldCost,
+              receivedDate: new Date(),
+            },
+            tx
+          );
+
+          newItem.costPriceAtSale = oldCost;
+          totalFIFOCogs += newQty * oldCost;
+        }
+      }
+    }
+
+    // 3. Delete old InvoiceItems and recreate with new items
+    await tx.invoiceItem.deleteMany({ where: { invoiceId: existing.id } });
+    for (const newItem of validatedItems) {
+      await tx.invoiceItem.create({
+        data: {
+          invoiceId: existing.id,
+          productId: newItem.productId,
+          quantity: newItem.quantity,
+          unitPrice: newItem.unitPrice,
+          costPriceAtSale: newItem.costPriceAtSale,
+          discountType: newItem.discountType,
+          discountValue: newItem.discountValue,
+          discountAmount: newItem.discountAmount,
+          totalPrice: newItem.totalPrice,
+        },
+      });
+    }
+
+    // 4. Customer Ledger Adjustment (Only if CREDIT sale)
+    if (finalCustomerId && finalSaleType === "CREDIT") {
+      const oldNetCharge = Number(existing.total) - Number(existing.transportDiscount || 0);
+      const newNetCharge = Number(total) - Number(transportDiscount || 0);
+      const delta = Math.round((newNetCharge - oldNetCharge) * 100) / 100;
+
+      if (delta > 0) {
+        await ledgerModel.recordCustomerLedgerEntry(
+          {
+            customerId: finalCustomerId,
+            debit: delta,
+            credit: 0,
+            referenceType: "INVOICE",
+            referenceId: existing.id,
+            description: `Correction: ${editReason || "Item adjustment"} on Invoice ${existing.invoiceNo}`,
+          },
+          tx
+        );
+      } else if (delta < 0) {
+        await ledgerModel.recordCustomerLedgerEntry(
+          {
+            customerId: finalCustomerId,
+            debit: 0,
+            credit: Math.abs(delta),
+            referenceType: "INVOICE",
+            referenceId: existing.id,
+            description: `Correction: ${editReason || "Item adjustment"} on Invoice ${existing.invoiceNo}`,
+          },
+          tx
+        );
+      }
+    }
+
+    // 5. Replace General Ledger entries cleanly
+    await tx.gLJournalEntry.deleteMany({
+      where: { referenceType: "INVOICE", referenceId: existing.id },
+    });
+
+    const totalCOGS = Math.round(totalFIFOCogs * 100) / 100;
+    const glEntries = [];
+    if (finalSaleType === "CREDIT") {
+      const arAmount = Math.round((netPayable - Number(paidAmount !== undefined ? paidAmount : existing.paidAmount) - Number(creditApplied !== undefined ? creditApplied : existing.creditApplied)) * 100) / 100;
+      if (arAmount > 0) {
+        glEntries.push({ code: "1100", debit: arAmount, credit: 0, description: `AR for Invoice ${existing.invoiceNo}` });
+      }
+      if (Number(paidAmount !== undefined ? paidAmount : existing.paidAmount) > 0) {
+        glEntries.push({ code: "1000", debit: Number(paidAmount !== undefined ? paidAmount : existing.paidAmount), credit: 0, description: `Cash received upfront for Invoice ${existing.invoiceNo}` });
+      }
+      if (Number(creditApplied !== undefined ? creditApplied : existing.creditApplied) > 0) {
+        glEntries.push({ code: "2100", debit: Number(creditApplied !== undefined ? creditApplied : existing.creditApplied), credit: 0, description: `Store credit applied to Invoice ${existing.invoiceNo}` });
+      }
+    } else {
+      const cashReceived = Math.round((netPayable - Number(creditApplied !== undefined ? creditApplied : existing.creditApplied)) * 100) / 100;
+      if (cashReceived > 0) {
+        glEntries.push({ code: "1000", debit: cashReceived, credit: 0, description: `Cash for Invoice ${existing.invoiceNo}` });
+      }
+      if (Number(creditApplied !== undefined ? creditApplied : existing.creditApplied) > 0) {
+        glEntries.push({ code: "2100", debit: Number(creditApplied !== undefined ? creditApplied : existing.creditApplied), credit: 0, description: `Store credit applied to Invoice ${existing.invoiceNo}` });
+      }
+    }
+    glEntries.push({ code: "4000", debit: 0, credit: total, description: `Sales Revenue for Invoice ${existing.invoiceNo}` });
+
+    if (Number(transportDiscount || 0) > 0) {
+      glEntries.push({ code: "6000", debit: Number(transportDiscount), credit: 0, description: `Transport discount expense for Invoice ${existing.invoiceNo}` });
+    }
+
+    if (totalCOGS > 0) {
+      glEntries.push({ code: "5000", debit: totalCOGS, credit: 0, description: `COGS for Invoice ${existing.invoiceNo}` });
+      glEntries.push({ code: "1300", debit: 0, credit: totalCOGS, description: `Inventory asset reduction for Invoice ${existing.invoiceNo}` });
+    }
+
+    await glModel.postGLJournalEntries(
+      glEntries,
+      { referenceType: "INVOICE", referenceId: existing.id, createdById, entryDate: postingDate },
+      tx
+    );
+
+    // 6. Update Invoice record (store audit trail in correctionNotes, never in printable description)
+    const baseNote = extractUserNote(description !== undefined ? description : existing.description) || "";
+    const timestamp = new Date().toISOString();
+    const auditEntry = `[${timestamp}] ${editReason || "Admin edited"}`;
+    const prevCorrectionNotes = existing.correctionNotes || "";
+    const nextCorrectionNotes = prevCorrectionNotes ? `${prevCorrectionNotes}\n${auditEntry}` : auditEntry;
+
+    const updated = await tx.invoice.update({
+      where: { id: existing.id },
+      data: {
+        customerId: finalCustomerId,
+        salesmanId: finalSalesmanId,
+        saleType: finalSaleType,
+        invoiceDate: postingDate,
+        subtotal,
+        discount: finalDiscount,
+        headerDiscount,
+        transportDiscount: Number(transportDiscount || 0),
+        total,
+        paidAmount: Number(paidAmount !== undefined ? paidAmount : existing.paidAmount),
+        creditApplied: Number(creditApplied !== undefined ? creditApplied : existing.creditApplied),
+        balanceDue,
+        status,
+        documentStatus: "POSTED",
+        description: baseNote || null,
+        correctionNotes: nextCorrectionNotes,
+      },
+    });
+
+    return unpackInvoiceData(updated);
+  });
+}
+
+/**
+ * OPTION B: Void / Cancel a POSTED invoice.
+ * Requires supervisor secret key.
+ * Restores stock, reverses customer ledger balance, posts reversing GL entries,
+ * and marks the invoice as VOIDED.
+ */
+async function voidInvoice(id, { secretKey, reason }, createdById) {
+  const env = require("../config/env");
+  if (secretKey !== env.registrationSecret && secretKey !== env.superAdminKey) {
+    const error = new Error("Invalid authorization secret key.");
+    error.statusCode = 403;
+    throw error;
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const invoice = await tx.invoice.findUnique({
+      where: { id: Number(id) },
+      include: {
+        items: true,
+        salesReturns: true,
+      },
+    });
+
+    if (!invoice) {
+      const error = new Error("Invoice not found.");
+      error.statusCode = 404;
+      throw error;
+    }
+
+    if (invoice.documentStatus === "VOIDED") {
+      const error = new Error("Invoice is already voided.");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    // Check if there are active sales returns
+    const activeReturns = (invoice.salesReturns || []).length;
+    if (activeReturns > 0 || Number(invoice.returnedAmount || 0) > 0) {
+      const error = new Error("Cannot void an invoice with recorded sales returns. Please handle returns first.");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    // Verify accounting period
+    await systemModel.verifyPeriodNotClosed(invoice.invoiceDate, tx);
+
+    const invoiceNo = invoice.invoiceNo;
+    const customerId = invoice.customerId;
+    const saleType = invoice.saleType;
+    const total = Number(invoice.total || 0);
+    const balanceDue = Number(invoice.balanceDue || 0);
+    const paidAmount = Number(invoice.paidAmount || 0);
+    const creditApplied = Number(invoice.creditApplied || 0);
+    const transportDiscount = Number(invoice.transportDiscount || 0);
+
+    // 1. Restore Stock for all line items
+    for (const item of invoice.items) {
+      await stockModel.adjustStock(
+        {
+          productId: item.productId,
+          quantity: item.quantity,
+          type: "IN",
+          referenceType: "INVOICE",
+          referenceId: invoice.id,
+          description: `Restored stock - Voided Invoice ${invoiceNo}: ${reason}`,
+          createdById,
+        },
+        tx
+      );
+
+      await fifoCostModel.restoreFIFOCost(
+        {
+          productId: item.productId,
+          quantity: item.quantity,
+          unitCost: item.costPriceAtSale,
+          receivedDate: new Date(),
+        },
+        tx
+      );
+    }
+
+    // 2. Reverse Customer Ledger
+    if (customerId) {
+      if (saleType === "CREDIT") {
+        if (balanceDue > 0) {
+          await ledgerModel.recordCustomerLedgerEntry(
+            {
+              customerId,
+              debit: 0,
+              credit: balanceDue,
+              referenceType: "INVOICE",
+              referenceId: invoice.id,
+              description: `Voided Credit Invoice ${invoiceNo}: ${reason}`,
+            },
+            tx
+          );
+        }
+        if (paidAmount > 0) {
+          await ledgerModel.recordCustomerLedgerEntry(
+            {
+              customerId,
+              debit: paidAmount,
+              credit: 0,
+              referenceType: "INVOICE",
+              referenceId: invoice.id,
+              description: `Cash refund for Voided Invoice ${invoiceNo}`,
+            },
+            tx
+          );
+        }
+      } else if (saleType === "CASH" && creditApplied > 0) {
+        await ledgerModel.recordCustomerLedgerEntry(
+          {
+            customerId,
+            debit: 0,
+            credit: creditApplied,
+            referenceType: "INVOICE",
+            referenceId: invoice.id,
+            description: `Store credit restored for Voided Invoice ${invoiceNo}`,
+          },
+          tx
+        );
+      }
+    }
+
+    // 3. Post Reversing GL Journal Entries
+    const totalCOGS = invoice.items.reduce((sum, item) => sum + (item.quantity * Number(item.costPriceAtSale || 0)), 0);
+    const glEntries = [];
+
+    if (total > 0) {
+      glEntries.push({ code: "4000", debit: total, credit: 0, description: `Reversal of Sales Revenue for Voided Invoice ${invoiceNo}` });
+    }
+
+    if (saleType === "CREDIT") {
+      if (balanceDue > 0) {
+        glEntries.push({ code: "1100", debit: 0, credit: balanceDue, description: `AR reversal for Voided Invoice ${invoiceNo}` });
+      }
+      if (paidAmount > 0) {
+        glEntries.push({ code: "1000", debit: 0, credit: paidAmount, description: `Cash refund for Voided Invoice ${invoiceNo}` });
+      }
+      if (creditApplied > 0) {
+        glEntries.push({ code: "2100", debit: 0, credit: creditApplied, description: `Store credit reversal for Voided Invoice ${invoiceNo}` });
+      }
+    } else {
+      const cashReceived = Math.round((total - transportDiscount - creditApplied) * 100) / 100;
+      if (cashReceived > 0) {
+        glEntries.push({ code: "1000", debit: 0, credit: cashReceived, description: `Cash refund for Voided Invoice ${invoiceNo}` });
+      }
+      if (creditApplied > 0) {
+        glEntries.push({ code: "2100", debit: 0, credit: creditApplied, description: `Store credit restored for Voided Invoice ${invoiceNo}` });
+      }
+    }
+
+    if (transportDiscount > 0) {
+      glEntries.push({ code: "6000", debit: 0, credit: transportDiscount, description: `Transport expense reversal for Voided Invoice ${invoiceNo}` });
+    }
+
+    if (totalCOGS > 0) {
+      glEntries.push({ code: "1300", debit: totalCOGS, credit: 0, description: `Inventory asset recovery for Voided Invoice ${invoiceNo}` });
+      glEntries.push({ code: "5000", debit: 0, credit: totalCOGS, description: `COGS reversal for Voided Invoice ${invoiceNo}` });
+    }
+
+    if (glEntries.length > 0) {
+      await glModel.postGLJournalEntries(
+        glEntries,
+        { referenceType: "INVOICE", referenceId: invoice.id, createdById, entryDate: new Date() },
+        tx
+      );
+    }
+
+    // 4. Update Invoice status
+    const baseNote = extractUserNote(invoice.description) || "";
+    const updated = await tx.invoice.update({
+      where: { id: invoice.id },
+      data: {
+        documentStatus: "VOIDED",
+        balanceDue: 0,
+        status: "PAID",
+        description: packDescription(
+          (baseNote ? `${baseNote} ` : "") + `[VOIDED: ${reason}]`,
+          []
+        ),
+      },
+    });
+
+    return unpackInvoiceData(updated);
+  });
+}
+
+/**
  * Returns all invoices matching filters, ordered by creation date desc.
  */
 async function getAllInvoices({ where, skip, take }) {
@@ -832,9 +1411,13 @@ async function getAllInvoices({ where, skip, take }) {
       },
       items: {
         select: {
+          productId: true,
           quantity: true,
           unitPrice: true,
           costPriceAtSale: true,
+          discountType: true,
+          discountValue: true,
+          discountAmount: true,
           totalPrice: true,
         },
       },
@@ -925,6 +1508,8 @@ async function getInvoiceById(id) {
 module.exports = {
   createInvoice,
   updateInvoice,
+  adminEditInvoice,
+  voidInvoice,
   confirmInvoice,
   deleteDraftInvoice,
   getAllInvoices,

@@ -517,6 +517,7 @@ model Invoice {
   invoiceDate    DateTime @default(now())
   subtotal          Decimal  @db.Decimal(12, 2)
   discount          Decimal? @default(0) @db.Decimal(12, 2)
+  headerDiscount    Decimal? @default(0) @db.Decimal(12, 2) // Extra / Additional invoice-level discount only
   transportDiscount Decimal? @default(0) @db.Decimal(12, 2)
   total             Decimal  @db.Decimal(12, 2) // subtotal - discount; this is what counts toward salesman targets
   paidAmount        Decimal  @default(0) @db.Decimal(12, 2)
@@ -524,9 +525,10 @@ model Invoice {
   returnedAmount    Decimal  @default(0) @db.Decimal(12, 2)
   balanceDue        Decimal  @default(0) @db.Decimal(12, 2) // total - transportDiscount - paidAmount - creditApplied - returnedAmount
 
-  status         InvoiceStatus  @default(UNPAID) // derived from (paidAmount + creditApplied) vs total
-  documentStatus DocumentStatus @default(POSTED)
-  description    String?
+  status          InvoiceStatus  @default(UNPAID) // derived from (paidAmount + creditApplied) vs total
+  documentStatus  DocumentStatus @default(POSTED)
+  description     String?
+  correctionNotes String? // Internal admin edit audit log (never printed)
 
   // The logged-in User who entered this invoice - NOT the Salesman.
   // salesmanId says who gets sales credit for the deal; createdById
@@ -566,7 +568,11 @@ model InvoiceItem {
   // YOU back when it sold, not today's cost.
   costPriceAtSale Decimal @db.Decimal(12, 4)
 
-  totalPrice Decimal @db.Decimal(12, 2) // quantity * unitPrice
+  discountType   String? // "PER_PIECE" | "%" | "PKR"
+  discountValue  Decimal? @default(0) @db.Decimal(12, 2) // e.g. 20 (for 20/pc) or 2 (for 2%)
+  discountAmount Decimal? @default(0) @db.Decimal(12, 2) // exact line discount in PKR
+
+  totalPrice Decimal @db.Decimal(12, 2) // (quantity * unitPrice) - discountAmount
 
   invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   product Product @relation(fields: [productId], references: [id])

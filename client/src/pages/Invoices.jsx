@@ -1,22 +1,23 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import api from "../services/api";
-import { Receipt, Plus, Search, Eye, Printer, Trash2, Calendar, Edit3, CheckCircle, Lock, AlertTriangle, X, ChevronDown, User } from "lucide-react";
+import { Receipt, Plus, Search, Eye, Printer, Trash2, Calendar, Edit3, CheckCircle, Lock, AlertTriangle, X, ChevronDown, User, ShieldAlert, Ban } from "lucide-react";
 import Toast from "../components/Toast";
 import { useAuth } from "../context/AuthContext";
-import { formatCurrency, formatCurrencyNoDecimals } from "../utils/format";
+import { formatCurrency, formatCurrencyNoDecimals, getLocalDateString } from "../utils/format";
 
-// Helper: extract human-readable note if description holds packed metadata
+// Helper: extract human-readable note if description holds packed metadata, and hide [Corrected: ...] tags on print
 const extractCleanNote = (desc) => {
   if (!desc) return "";
+  let text = desc;
   if (typeof desc === "string" && desc.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(desc);
       if (parsed && typeof parsed === "object" && "itemDiscounts" in parsed) {
-        return parsed.note || "";
+        text = parsed.note || "";
       }
     } catch {}
   }
-  return desc;
+  return String(text).replace(/\s*\[Corrected:[^\]]*\]/gi, "").trim();
 };
 
 const Invoices = () => {
@@ -43,6 +44,7 @@ const Invoices = () => {
 
   // Search & Filter
   const [searchNo, setSearchNo] = useState("");
+  const [debouncedSearchNo, setDebouncedSearchNo] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [docStatusFilter, setDocStatusFilter] = useState("all");
   const [dateMode, setDateMode] = useState("all"); // "all" | "today" | "yesterday" | "single" | "range"
@@ -54,6 +56,10 @@ const Invoices = () => {
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingInvoiceId, setEditingInvoiceId] = useState(null);
   const [editingInvoiceNo, setEditingInvoiceNo] = useState("");
+  const [originalItemsMap, setOriginalItemsMap] = useState({});
+  const [isAdminEditing, setIsAdminEditing] = useState(false);
+  const [adminSecretKey, setAdminSecretKey] = useState("");
+  const [adminEditReason, setAdminEditReason] = useState("");
 
   const [customerId, setCustomerId] = useState("");
   const [customerSearchQuery, setCustomerSearchQuery] = useState("");
@@ -79,6 +85,9 @@ const Invoices = () => {
   // Confirmation & Delete Modal State
   const [confirmModalInvoice, setConfirmModalInvoice] = useState(null);
   const [deleteModalInvoice, setDeleteModalInvoice] = useState(null);
+  const [voidModalInvoice, setVoidModalInvoice] = useState(null);
+  const [voidSecretKey, setVoidSecretKey] = useState("");
+  const [voidReason, setVoidReason] = useState("");
   const [actionLoading, setActionLoading] = useState(false);
 
   // Print & Details State
@@ -105,17 +114,17 @@ const Invoices = () => {
     try {
       setLoading(true);
       let queryParams = `?page=${page}&limit=${limit}`;
-      if (searchNo.trim()) queryParams += `&search=${encodeURIComponent(searchNo.trim())}`;
+      if (debouncedSearchNo.trim()) queryParams += `&search=${encodeURIComponent(debouncedSearchNo.trim())}`;
       if (statusFilter !== "all") queryParams += `&status=${statusFilter}`;
       if (docStatusFilter !== "all") queryParams += `&documentStatus=${docStatusFilter}`;
 
       if (dateMode === "today") {
-        const todayStr = new Date().toISOString().split("T")[0];
+        const todayStr = getLocalDateString();
         queryParams += `&date=${todayStr}`;
       } else if (dateMode === "yesterday") {
         const y = new Date();
         y.setDate(y.getDate() - 1);
-        const yStr = y.toISOString().split("T")[0];
+        const yStr = getLocalDateString(y);
         queryParams += `&date=${yStr}`;
       } else if (dateMode === "single" && singleDate) {
         queryParams += `&date=${singleDate}`;
@@ -153,12 +162,29 @@ const Invoices = () => {
   };
 
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearchNo(searchNo);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchNo]);
+
+  useEffect(() => {
     fetchInvoices();
-  }, [page, searchNo, statusFilter, docStatusFilter, dateMode, singleDate, fromDate, toDate]);
+  }, [page, debouncedSearchNo, statusFilter, docStatusFilter, dateMode, singleDate, fromDate, toDate]);
 
   useEffect(() => {
     fetchDependencies();
   }, []);
+
+  const filteredCustomers = useMemo(() => {
+    const q = customerSearchQuery.toLowerCase().trim();
+    if (!q) return customers;
+    return customers.filter(c =>
+      (c.name || "").toLowerCase().includes(q) ||
+      (c.phone || "").includes(q) ||
+      (c.address || "").toLowerCase().includes(q)
+    );
+  }, [customers, customerSearchQuery]);
 
   const addItemRow = () => {
     setItems(prev => [...prev, { productId: "", quantity: "1", unitPrice: "", discountType: "PER_PIECE", discountValue: "0" }]);
@@ -260,6 +286,10 @@ const Invoices = () => {
   const resetForm = () => {
     setEditingInvoiceId(null);
     setEditingInvoiceNo("");
+    setOriginalItemsMap({});
+    setIsAdminEditing(false);
+    setAdminSecretKey("");
+    setAdminEditReason("");
     setCustomerId("");
     setCustomerSearchQuery("");
     setIsCustomerDropdownOpen(false);
@@ -283,14 +313,28 @@ const Invoices = () => {
     setIsFormOpen(true);
   };
 
-  const openEditDraftForm = async (inv) => {
+  const openEditDraftForm = (inv) => openEditInvoiceForm(inv, false);
+  const openEditConfirmedForm = (inv) => openEditInvoiceForm(inv, true);
+
+  const openEditInvoiceForm = async (inv, isConfirmed = false) => {
     try {
       setLoading(true);
+      setIsAdminEditing(isConfirmed);
+      setAdminSecretKey("");
+      setAdminEditReason("");
       const res = await api.get(`/api/invoice/${inv.id}`);
       if (res.data && res.data.type === "success") {
         const fullInv = res.data.data;
-        if (fullInv.documentStatus === "POSTED") {
-          setToast({ message: "Confirmed invoices are immutable and cannot be edited.", type: "error" });
+        if (!isConfirmed && fullInv.documentStatus === "POSTED") {
+          setToast({ message: "Confirmed invoices can only be edited via Admin Correction.", type: "error" });
+          return;
+        }
+        if (fullInv.documentStatus === "VOIDED") {
+          setToast({ message: "Voided invoices cannot be edited.", type: "error" });
+          return;
+        }
+        if (isConfirmed && (fullInv.salesReturns?.length > 0 || Number(fullInv.returnedAmount || 0) > 0)) {
+          setToast({ message: "Cannot edit invoice with recorded sales returns.", type: "error" });
           return;
         }
 
@@ -299,8 +343,6 @@ const Invoices = () => {
         setCustomerId(fullInv.customerId ? fullInv.customerId.toString() : "");
         setSalesmanId(fullInv.salesmanId ? fullInv.salesmanId.toString() : "");
         setSaleType(fullInv.saleType || "CASH");
-        setDiscount(fullInv.discount ? fullInv.discount.toString() : "0");
-        setDiscountType("PKR");
         setTransportDiscount(fullInv.transportDiscount ? fullInv.transportDiscount.toString() : "0");
         setTransportDiscountType("PKR");
         setPaidAmount(fullInv.paidAmount ? fullInv.paidAmount.toString() : "0");
@@ -319,30 +361,38 @@ const Invoices = () => {
           } catch {}
         }
 
+        let loadedItemDiscTotal = 0;
+        const origMap = {};
         if (fullInv.items && fullInv.items.length > 0) {
           const loadedItems = fullInv.items.map((it) => {
             const qty = Number(it.quantity) || 1;
             const unitP = Number(it.unitPrice) || 0;
             const totalP = Number(it.totalPrice) || 0;
-            const itemDisc = Math.max(0, (qty * unitP) - totalP);
+            origMap[it.productId] = qty;
             const meta = legacyMetaMap[it.productId];
             const discountType = it.discountType || (meta ? meta.discountType : "PER_PIECE");
             let discountValue = "0";
-            if (it.discountValue !== undefined && it.discountValue !== null) {
+            if (it.discountValue !== undefined && it.discountValue !== null && Number(it.discountValue) > 0) {
               discountValue = it.discountValue.toString();
             } else if (meta && meta.discountValue !== undefined) {
               discountValue = meta.discountValue.toString();
+            } else if (it.discountAmount !== undefined && it.discountAmount !== null && Number(it.discountAmount) > 0 && qty > 0) {
+              discountValue = (Number(it.discountAmount) / qty).toString();
             } else if (qty > 0) {
+              const itemDisc = Math.max(0, (qty * unitP) - totalP);
               discountValue = (itemDisc / qty).toString();
             }
-            return {
+            const loadedRow = {
               productId: it.productId.toString(),
               quantity: it.quantity.toString(),
               unitPrice: it.unitPrice.toString(),
               discountType,
               discountValue,
             };
+            loadedItemDiscTotal += computeRowValues(loadedRow).lineDiscount;
+            return loadedRow;
           });
+          setOriginalItemsMap(origMap);
           setItems(loadedItems);
           setSearchQueries(
             loadedItems.map((it) => {
@@ -351,9 +401,17 @@ const Invoices = () => {
             })
           );
         } else {
+          setOriginalItemsMap({});
           setItems([{ productId: "", quantity: "1", unitPrice: "", discountType: "PKR", discountValue: "0" }]);
           setSearchQueries([""]);
         }
+
+        // Load only invoice-level Extra Disc (never combined item + header discount)
+        const storedHeaderDisc = fullInv.headerDiscount !== undefined && fullInv.headerDiscount !== null
+          ? Number(fullInv.headerDiscount)
+          : Math.max(0, Number(fullInv.discount || 0) - loadedItemDiscTotal);
+        setDiscount(storedHeaderDisc > 0 ? storedHeaderDisc.toString() : "0");
+        setDiscountType("PKR");
 
         setIsFormOpen(true);
       }
@@ -377,13 +435,15 @@ const Invoices = () => {
       return;
     }
 
-    // Verify stock availability if posting
+    // Verify stock availability if posting (account for existing invoice qty during Admin Edit)
     let totalCost = 0;
     for (let it of validItems) {
       const p = products.find(prod => prod.id === Number(it.productId));
       if (p) {
-        if (targetDocStatus === "POSTED" && Number(it.quantity) > p.stockQuantity) {
-          setToast({ message: `Cannot sell ${it.quantity} pieces of ${p.name}. Only ${p.stockQuantity} available in stock.`, type: "error" });
+        const existingQtyOnInvoice = isAdminEditing ? Number(originalItemsMap[Number(it.productId)] || 0) : 0;
+        const maxAllowed = p.stockQuantity + existingQtyOnInvoice;
+        if (targetDocStatus === "POSTED" && Number(it.quantity) > maxAllowed) {
+          setToast({ message: `Cannot sell ${it.quantity} pieces of ${p.name}. Only ${maxAllowed} available in stock.`, type: "error" });
           return;
         }
         totalCost += Number(it.quantity) * Number(p.costPrice);
@@ -402,6 +462,50 @@ const Invoices = () => {
       setSubmitting(true);
       if (Number(paidAmount) + Number(creditApplied) > netPayable) {
         setToast({ message: "Paid amount and applied credit cannot exceed net payable total.", type: "error" });
+        setSubmitting(false);
+        return;
+      }
+
+      if (isAdminEditing) {
+        if (!adminSecretKey) {
+          setToast({ message: "Supervisor authorization secret key is required.", type: "error" });
+          setSubmitting(false);
+          return;
+        }
+        const payload = {
+          customerId: customerId ? Number(customerId) : null,
+          salesmanId: salesmanId ? Number(salesmanId) : null,
+          saleType,
+          discount: calculatedDiscountAmount,
+          transportDiscount: calculatedTransportDiscountAmount,
+          paidAmount: Number(paidAmount) || 0,
+          creditApplied: Number(creditApplied) || 0,
+          description: description || null,
+          secretKey: adminSecretKey,
+          editReason: adminEditReason || "Clerical mistake corrected by supervisor",
+          items: validItems.map(it => {
+            const { lineDiscount } = computeRowValues(it);
+            return {
+              productId: Number(it.productId),
+              quantity: Number(it.quantity),
+              unitPrice: Number(it.unitPrice),
+              discount: lineDiscount,
+              discountType: it.discountType || "PER_PIECE",
+              discountValue: Number(it.discountValue || 0),
+            };
+          })
+        };
+
+        const response = await api.put(`/api/invoice/${editingInvoiceId}/admin-edit`, payload);
+        if (response.data && response.data.type === "success") {
+          setToast({
+            message: `Confirmed invoice ${response.data.data.invoiceNo} corrected successfully.`,
+            type: "success"
+          });
+          fetchInvoices();
+          fetchDependencies();
+          resetForm();
+        }
         return;
       }
 
@@ -451,6 +555,33 @@ const Invoices = () => {
       setToast({ message: err.response?.data?.message || "Failed to submit sales invoice.", type: "error" });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleVoidInvoice = async () => {
+    if (!voidSecretKey || !voidReason || voidReason.trim().length < 3) {
+      setToast({ message: "Please provide supervisor secret key and a valid reason (min 3 characters).", type: "error" });
+      return;
+    }
+    try {
+      setActionLoading(true);
+      const res = await api.post(`/api/invoice/${voidModalInvoice.id}/void`, {
+        secretKey: voidSecretKey,
+        reason: voidReason.trim(),
+      });
+      if (res.data && res.data.type === "success") {
+        setToast({ message: res.data.message || `Invoice ${voidModalInvoice.invoiceNo} voided successfully.`, type: "success" });
+        setVoidModalInvoice(null);
+        setVoidSecretKey("");
+        setVoidReason("");
+        fetchInvoices();
+        fetchDependencies();
+      }
+    } catch (err) {
+      console.error(err);
+      setToast({ message: err.response?.data?.message || "Failed to void invoice.", type: "error" });
+    } finally {
+      setActionLoading(false);
     }
   };
 
@@ -623,6 +754,7 @@ const Invoices = () => {
               <option value="all">All Documents</option>
               <option value="DRAFT">Drafts (Editable)</option>
               <option value="POSTED">Confirmed (Locked)</option>
+              <option value="VOIDED">Voided / Cancelled</option>
             </select>
 
             <select
@@ -670,12 +802,18 @@ const Invoices = () => {
               <div>
                 <h3 className="font-bold text-xl text-slate-900 dark:text-white flex items-center gap-2">
                   <Receipt className="text-sky-600" size={22} />
-                  {editingInvoiceId ? `Edit Draft Invoice: #${editingInvoiceNo}` : "Raise New Sales Invoice"}
+                  {isAdminEditing
+                    ? `Admin Correction: #${editingInvoiceNo}`
+                    : editingInvoiceId
+                      ? `Edit Draft Invoice: #${editingInvoiceNo}`
+                      : "Raise New Sales Invoice"}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  {editingInvoiceId
-                    ? "Modify draft line items, quantities, or discounts before confirming."
-                    : "Enter line items, select discount mode (Per Piece / % / PKR), and save as draft or confirm."}
+                  {isAdminEditing
+                    ? "Modify items or quantities on this confirmed invoice with supervisor authorization."
+                    : editingInvoiceId
+                      ? "Modify draft line items, quantities, or discounts before confirming."
+                      : "Enter line items, select discount mode (Per Piece / % / PKR), and save as draft or confirm."}
                 </p>
               </div>
               <button
@@ -691,6 +829,20 @@ const Invoices = () => {
             <form onSubmit={(e) => { e.preventDefault(); }} className="flex flex-col flex-1 min-h-0 overflow-hidden">
               {/* Scrollable Content Body */}
               <div className="flex-1 overflow-y-auto px-6 py-4 space-y-5 min-h-0">
+                {isAdminEditing && (
+                  <div className="bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 p-3.5 rounded-xl flex items-center justify-between text-xs font-semibold">
+                    <div className="flex items-center gap-2.5">
+                      <ShieldAlert size={20} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                      <div>
+                        <p className="font-bold">Admin Correction Mode &bull; #{editingInvoiceNo}</p>
+                        <p className="font-normal text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">
+                          Editing this confirmed invoice directly adjusts stock quantities and customer ledger balances without creating customer returns.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* Header Fields */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
                   {/* Searchable Customer Account Field */}
@@ -804,15 +956,7 @@ const Invoices = () => {
                                 </button>
 
                                 {(() => {
-                                  const q = customerSearchQuery.toLowerCase().trim();
-                                  const filtered = customers.filter(c => {
-                                    if (!q) return true;
-                                    return (
-                                      (c.name || "").toLowerCase().includes(q) ||
-                                      (c.phone || "").includes(q) ||
-                                      (c.address || "").toLowerCase().includes(q)
-                                    );
-                                  });
+                                  const filtered = filteredCustomers;
 
                                   if (filtered.length === 0) {
                                     return (
@@ -1425,32 +1569,61 @@ const Invoices = () => {
                   Cancel / Close
                 </button>
 
-                <div className="flex items-center gap-2 w-full sm:w-auto order-1 sm:order-2">
-                  <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500 mr-2">
-                    <span>Payable:</span>
-                    <span className="font-black text-sky-600 dark:text-sky-400 text-sm">Rs. {formatCurrency(netPayable)}</span>
+                {isAdminEditing ? (
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto order-1 sm:order-2">
+                    <input
+                      type="password"
+                      required
+                      placeholder="Supervisor Secret Key *"
+                      value={adminSecretKey}
+                      onChange={(e) => setAdminSecretKey(e.target.value)}
+                      className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 text-slate-900 dark:text-white rounded-xl text-xs outline-none focus:ring-1 focus:ring-amber-500 font-semibold"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Correction Reason (e.g. qty mistake)"
+                      value={adminEditReason}
+                      onChange={(e) => setAdminEditReason(e.target.value)}
+                      className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 text-slate-900 dark:text-white rounded-xl text-xs outline-none focus:ring-1 focus:ring-amber-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => handleInvoiceSubmit("POSTED")}
+                      className="inline-flex items-center justify-center px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-colors shadow-sm disabled:opacity-50 shrink-0"
+                    >
+                      <CheckCircle size={14} className="mr-1.5" />
+                      Save Correction (Locked)
+                    </button>
                   </div>
+                ) : (
+                  <div className="flex items-center gap-2 w-full sm:w-auto order-1 sm:order-2">
+                    <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500 mr-2">
+                      <span>Payable:</span>
+                      <span className="font-black text-sky-600 dark:text-sky-400 text-sm">Rs. {formatCurrency(netPayable)}</span>
+                    </div>
 
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => handleInvoiceSubmit("DRAFT")}
-                    className="flex-1 sm:flex-none inline-flex items-center justify-center px-4 py-2 text-xs font-bold text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 hover:bg-amber-200 dark:hover:bg-amber-900/60 rounded-xl transition-colors shadow-xs disabled:opacity-50"
-                  >
-                    <Edit3 size={14} className="mr-1.5" />
-                    {editingInvoiceId ? "Save Draft Changes" : "Save as Draft"}
-                  </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => handleInvoiceSubmit("DRAFT")}
+                      className="flex-1 sm:flex-none inline-flex items-center justify-center px-4 py-2 text-xs font-bold text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 hover:bg-amber-200 dark:hover:bg-amber-900/60 rounded-xl transition-colors shadow-xs disabled:opacity-50"
+                    >
+                      <Edit3 size={14} className="mr-1.5" />
+                      {editingInvoiceId ? "Save Draft Changes" : "Save as Draft"}
+                    </button>
 
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => handleInvoiceSubmit("POSTED")}
-                    className="flex-1 sm:flex-none inline-flex items-center justify-center px-5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors shadow-sm disabled:opacity-50"
-                  >
-                    <Lock size={14} className="mr-1.5" />
-                    {editingInvoiceId ? "Confirm & Lock Invoice" : "Confirm & Post (Locked)"}
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => handleInvoiceSubmit("POSTED")}
+                      className="flex-1 sm:flex-none inline-flex items-center justify-center px-5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors shadow-sm disabled:opacity-50"
+                    >
+                      <Lock size={14} className="mr-1.5" />
+                      {editingInvoiceId ? "Confirm & Lock Invoice" : "Confirm & Post (Locked)"}
+                    </button>
+                  </div>
+                )}
               </div>
             </form>
           </div>
@@ -1542,6 +1715,90 @@ const Invoices = () => {
         </div>
       )}
 
+      {/* Option B: Void Invoice Modal */}
+      {voidModalInvoice && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-xl space-y-4">
+            <div className="flex items-center gap-3 text-rose-600 dark:text-rose-400">
+              <div className="p-2.5 bg-rose-50 dark:bg-rose-950/40 rounded-xl border border-rose-200 dark:border-rose-900/40">
+                <Ban size={24} />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-900 dark:text-white">Void / Cancel Invoice</h3>
+                <p className="text-xs text-slate-500">{voidModalInvoice.invoiceNo} &bull; {voidModalInvoice.customer?.name || "Walk-In Counter"}</p>
+              </div>
+            </div>
+
+            <div className="p-3 bg-rose-50 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900/30 rounded-xl text-xs text-rose-800 dark:text-rose-300 space-y-1">
+              <p className="font-semibold">⚠️ This will permanently void this invoice:</p>
+              <ul className="list-disc list-inside text-[11px] space-y-0.5 text-rose-700 dark:text-rose-400">
+                <li>All line item quantities will be returned to inventory stock</li>
+                <li>Outstanding receivable balance will be cleared from customer ledger</li>
+                <li>Reversing General Ledger entries will be posted</li>
+              </ul>
+            </div>
+
+            <div className="space-y-3 pt-1">
+              <div>
+                <label className="text-xs font-semibold text-slate-400 uppercase block mb-1">
+                  Cancellation Reason *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Clerical mistake on quantity, customer cancelled order"
+                  value={voidReason}
+                  onChange={(e) => setVoidReason(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs outline-none focus:ring-1 focus:ring-rose-500 font-medium text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-400 uppercase block mb-1">
+                  Supervisor Secret Key *
+                </label>
+                <input
+                  type="password"
+                  required
+                  placeholder="Enter supervisor authorization key"
+                  value={voidSecretKey}
+                  onChange={(e) => setVoidSecretKey(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs outline-none focus:ring-1 focus:ring-rose-500 font-medium text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={actionLoading}
+                onClick={() => {
+                  setVoidModalInvoice(null);
+                  setVoidSecretKey("");
+                  setVoidReason("");
+                }}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={actionLoading}
+                onClick={handleVoidInvoice}
+                className="flex items-center px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl transition-colors shadow-xs disabled:opacity-50"
+              >
+                {actionLoading ? (
+                  <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-1.5" />
+                ) : (
+                  <Ban size={13} className="mr-1.5" />
+                )}
+                Confirm Void
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Invoices List Table */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
         {loading && invoices.length === 0 ? (
@@ -1585,6 +1842,10 @@ const Invoices = () => {
                         {inv.documentStatus === "DRAFT" ? (
                           <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-extrabold rounded-full bg-amber-50 text-amber-700 border border-amber-300 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800">
                             <Edit3 size={10} className="mr-1" /> DRAFT
+                          </span>
+                        ) : inv.documentStatus === "VOIDED" ? (
+                          <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-extrabold rounded-full bg-rose-50 text-rose-700 border border-rose-300 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800">
+                            <Ban size={10} className="mr-1" /> VOIDED
                           </span>
                         ) : (
                           <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-extrabold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-300 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800">
@@ -1689,6 +1950,28 @@ const Invoices = () => {
                                 <Trash2 size={13} />
                               </button>
                             </>
+                          ) : inv.documentStatus === "POSTED" ? (
+                            <>
+                              <button
+                                onClick={() => openEditConfirmedForm(inv)}
+                                title="Admin Edit / Correct Confirmed Invoice"
+                                className="inline-flex items-center px-2 py-1 text-xs font-semibold text-sky-700 dark:text-sky-400 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 border border-sky-200 dark:border-sky-900/50 rounded-lg transition-colors"
+                              >
+                                <Edit3 size={11} className="mr-1" /> Edit
+                              </button>
+
+                              <button
+                                onClick={() => {
+                                  setVoidModalInvoice(inv);
+                                  setVoidSecretKey("");
+                                  setVoidReason("");
+                                }}
+                                title="Void / Cancel Confirmed Invoice"
+                                className="inline-flex items-center px-2 py-1 text-xs font-semibold text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 border border-rose-200 dark:border-rose-900/50 rounded-lg transition-colors"
+                              >
+                                <Ban size={11} className="mr-1" /> Void
+                              </button>
+                            </>
                           ) : null}
 
                           <button
@@ -1746,6 +2029,10 @@ const Invoices = () => {
                   <span className="px-2 py-0.5 text-[10px] font-extrabold rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-300">
                     DRAFT
                   </span>
+                ) : selectedInvoice.documentStatus === "VOIDED" ? (
+                  <span className="px-2 py-0.5 text-[10px] font-extrabold rounded-full bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-300 border border-rose-300">
+                    VOIDED / CANCELLED
+                  </span>
                 ) : (
                   <span className="px-2 py-0.5 text-[10px] font-extrabold rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-300">
                     CONFIRMED
@@ -1797,6 +2084,18 @@ const Invoices = () => {
               </div>
             )}
 
+            {/* If Voided, show warning banner */}
+            {selectedInvoice.documentStatus === "VOIDED" && (
+              <div className="no-print p-3 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/40 rounded-xl flex items-center gap-3">
+                <div className="flex items-center gap-2 text-xs text-rose-800 dark:text-rose-300">
+                  <Ban size={16} className="shrink-0 text-rose-600" />
+                  <span>
+                    This invoice is <strong>VOIDED / CANCELLED</strong>. Inventory and customer ledger balances have been completely reversed.
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* Print Sheet Area */}
             {printFormat === "thermal" ? (
               <div className="thermal-receipt text-slate-900 dark:text-slate-100 space-y-4 print:text-black">
@@ -1806,7 +2105,7 @@ const Invoices = () => {
                   <p className="text-[9px]">Phone: 03342320521</p>
                   <hr className="my-2 border-dashed border-slate-300 dark:border-slate-700 print:border-black" />
                   <p className="text-[10px] font-bold">
-                    {selectedInvoice.documentStatus === "DRAFT" ? "[DRAFT] " : ""}RECEIPT: {selectedInvoice.invoiceNo}
+                    {selectedInvoice.documentStatus === "DRAFT" ? "[DRAFT] " : selectedInvoice.documentStatus === "VOIDED" ? "[VOIDED] " : ""}RECEIPT: {selectedInvoice.invoiceNo}
                   </p>
                   <p className="text-[9px]">Date: {new Date(selectedInvoice.invoiceDate).toLocaleString()}</p>
                 </div>
@@ -1814,7 +2113,6 @@ const Invoices = () => {
                 <div className="text-[10px] space-y-0.5">
                   <p>Customer: <span className="font-bold capitalize">{selectedInvoice.customer?.name || "Walk-In counter"}</span></p>
                   {selectedInvoice.salesman && <p>Salesman: <span className="font-bold capitalize">{selectedInvoice.salesman.name}</span></p>}
-                  {selectedInvoice.createdBy && <p>Operator: <span className="font-bold capitalize">{selectedInvoice.createdBy.name}</span></p>}
                   <p>Type: <span className="font-bold">{selectedInvoice.saleType}</span></p>
                 </div>
 
@@ -1899,12 +2197,7 @@ const Invoices = () => {
                   )}
                 </div>
 
-                <hr className="border-dashed border-slate-300 dark:border-slate-700 print:border-black" />
-
-                <div className="text-center text-[9px] italic mt-2">
-                  <p>Thank you for shopping with us!</p>
-                  <p>Powered by Sameer Distributors</p>
-                </div>
+                <hr className="border-dashed border-slate-300 dark:border-slate-700 print:border-black mt-3" />
               </div>
             ) : (
               <div className="print-area text-slate-900 dark:text-slate-100 font-sans" style={{ fontSize: '12px' }}>
@@ -1917,14 +2210,11 @@ const Invoices = () => {
                 {/* ===== INVOICE META ===== */}
                 <div style={{ marginBottom: '12px', lineHeight: '1.8' }}>
                   <p style={{ margin: '0' }}>
-                    <strong>Invoice No:</strong> {selectedInvoice.invoiceNo} {selectedInvoice.documentStatus === "DRAFT" ? "(DRAFT)" : ""}
+                    <strong>Invoice No:</strong> {selectedInvoice.invoiceNo} {selectedInvoice.documentStatus === "DRAFT" ? "(DRAFT)" : selectedInvoice.documentStatus === "VOIDED" ? "(VOIDED / CANCELLED)" : ""}
                   </p>
-                  <p style={{ margin: '0' }}><strong>Date:</strong> {new Date(selectedInvoice.invoiceDate).toISOString().split('T')[0]}</p>
+                  <p style={{ margin: '0' }}><strong>Date:</strong> {getLocalDateString(selectedInvoice.invoiceDate)}</p>
                   {selectedInvoice.salesman && (
                     <p style={{ margin: '0' }}><strong>Booker:</strong> {selectedInvoice.salesman.name.toUpperCase()}</p>
-                  )}
-                  {selectedInvoice.createdBy && (
-                    <p style={{ margin: '0' }}><strong>Operator:</strong> {selectedInvoice.createdBy.name.toUpperCase()}</p>
                   )}
                   <p style={{ margin: '0' }}><strong>Bill To:</strong> {(selectedInvoice.customer?.name || 'Counter Cash Customer').toUpperCase()}</p>
                   {selectedInvoice.customer?.address && (
@@ -1936,9 +2226,25 @@ const Invoices = () => {
                 {(() => {
                   const itemsWithDiscountInfo = (selectedInvoice.items || []).map((item) => {
                     const tpRate = Number(item.unitPrice);
-                    const lineTotal = tpRate * item.quantity;
-                    const discAmt = Math.max(0, lineTotal - Number(item.totalPrice));
-                    const netRate = item.quantity > 0 ? Number(item.totalPrice) / item.quantity : tpRate;
+                    const qty = Number(item.quantity) || 0;
+                    const lineTotal = tpRate * qty;
+
+                    // Compute item's own discount (never distorted by invoice-level Extra Disc)
+                    let discAmt = 0;
+                    if (item.discountAmount !== undefined && item.discountAmount !== null && Number(item.discountAmount) > 0) {
+                      discAmt = Math.round(Number(item.discountAmount) * 100) / 100;
+                    } else if (item.discountType === "%" && Number(item.discountValue) > 0) {
+                      discAmt = Math.round(((lineTotal * Number(item.discountValue)) / 100) * 100) / 100;
+                    } else if (item.discountType === "PER_PIECE" && Number(item.discountValue) > 0) {
+                      discAmt = Math.round((qty * Number(item.discountValue)) * 100) / 100;
+                    } else if (item.discountType === "PKR" && Number(item.discountValue) > 0) {
+                      discAmt = Math.round(Number(item.discountValue) * 100) / 100;
+                    } else {
+                      discAmt = Math.max(0, Math.round((lineTotal - Number(item.totalPrice)) * 100) / 100);
+                    }
+
+                    const discTotal = Math.max(0, Math.round((lineTotal - discAmt) * 100) / 100);
+                    const netRate = qty > 0 ? Math.round((discTotal / qty) * 100) / 100 : tpRate;
 
                     let isPercentDiscount = false;
                     let discPctDisplay = "";
@@ -1949,8 +2255,6 @@ const Invoices = () => {
                     } else if (item.discountType && item.discountType !== "%") {
                       isPercentDiscount = false;
                     } else if (discAmt > 0 && lineTotal > 0) {
-                      // Fallback detection for legacy invoices without stored discountType:
-                      // Only treat as percentage if discAmt matches an exact clean integer percentage
                       const rawPct = (discAmt / lineTotal) * 100;
                       const roundedPct = Math.round(rawPct);
                       const isCleanIntegerPct = Math.abs(rawPct - roundedPct) < 0.001;
@@ -1966,6 +2270,7 @@ const Invoices = () => {
                       tpRate,
                       lineTotal,
                       discAmt,
+                      discTotal,
                       netRate,
                       isPercentDiscount,
                       discPctDisplay,
@@ -1980,14 +2285,15 @@ const Invoices = () => {
                         <tr className="bg-slate-100 dark:bg-slate-800 border-t border-b border-slate-900 dark:border-slate-200 print:border-black">
                           <th style={{ padding: '5px 6px', textAlign: 'left', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">Product ID</th>
                           <th style={{ padding: '5px 6px', textAlign: 'left', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">Item</th>
+                          <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">Qty</th>
                           <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">TP Rate</th>
                           {hasPercentDiscount && (
                             <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">Disc %</th>
                           )}
                           <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">Disc Amt</th>
                           <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">Net Rate</th>
-                          <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">Qty</th>
-                          <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }}>Total</th>
+                          <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }} className="border-r border-slate-300 dark:border-slate-700 print:border-slate-300">Total</th>
+                          <th style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }}>Disc Total</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1995,6 +2301,7 @@ const Invoices = () => {
                           <tr key={item.id || idx} className="border-b border-slate-200 dark:border-slate-800 print:border-slate-200">
                             <td style={{ padding: '5px 6px', fontWeight: '600' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">{String(idx + 1).padStart(3, '0')}</td>
                             <td style={{ padding: '5px 6px', textTransform: 'uppercase', fontWeight: '500' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">{item.product?.name}{item.product?.size ? ` (${item.product.size})` : ""}</td>
+                            <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '600' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">{item.quantity}</td>
                             <td style={{ padding: '5px 6px', textAlign: 'right' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">{formatCurrency(item.tpRate)}</td>
                             {hasPercentDiscount && (
                               <td style={{ padding: '5px 6px', textAlign: 'right' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">
@@ -2003,8 +2310,8 @@ const Invoices = () => {
                             )}
                             <td style={{ padding: '5px 6px', textAlign: 'right' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">{formatCurrency(item.discAmt)}</td>
                             <td style={{ padding: '5px 6px', textAlign: 'right' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">{formatCurrency(item.netRate)}</td>
-                            <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '600' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">{item.quantity}</td>
-                            <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }}>{formatCurrency(item.lineTotal)}</td>
+                            <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '600' }} className="border-r border-slate-200 dark:border-slate-800 print:border-slate-200">{formatCurrency(item.lineTotal)}</td>
+                            <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: '700' }}>{formatCurrency(item.discTotal)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -2019,12 +2326,26 @@ const Invoices = () => {
                       <span>Items Subtotal:</span>
                       <span style={{ fontWeight: '700' }}>PKR {formatCurrency(Number(selectedInvoice.subtotal))}</span>
                     </div>
-                    {Number(selectedInvoice.discount) > 0 && (
-                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
-                        <span>Invoice Discount:</span>
-                        <span style={{ fontWeight: '600' }}>PKR {formatCurrency(Number(selectedInvoice.discount || 0))}</span>
-                      </div>
-                    )}
+                    {Number(selectedInvoice.discount) > 0 && (() => {
+                      const extraDisc = Number(selectedInvoice.headerDiscount || 0);
+                      const itemDiscTotal = Math.max(0, Math.round((Number(selectedInvoice.discount) - extraDisc) * 100) / 100);
+                      return (
+                        <>
+                          {itemDiscTotal > 0 && (
+                            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
+                              <span>{extraDisc > 0 ? "Item Discounts:" : "Invoice Discount:"}</span>
+                              <span style={{ fontWeight: '600' }}>PKR {formatCurrency(itemDiscTotal)}</span>
+                            </div>
+                          )}
+                          {extraDisc > 0 && (
+                            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
+                              <span>Additional Discount:</span>
+                              <span style={{ fontWeight: '600' }}>PKR {formatCurrency(extraDisc)}</span>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                     {Number(selectedInvoice.transportDiscount) > 0 ? (
                       <>
                         <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
@@ -2100,9 +2421,7 @@ const Invoices = () => {
                   </div>
                 ) : null}
 
-                <div className="border-t border-dashed border-slate-300 dark:border-slate-700 print:border-slate-300 text-slate-400" style={{ textAlign: 'center', marginTop: '16px', fontSize: '10px', paddingTop: '8px' }}>
-                  Thank you for your business! | Sameer Distributors | 03342320521
-                </div>
+                <div className="border-t border-dashed border-slate-300 dark:border-slate-700 print:border-slate-300" style={{ marginTop: '16px' }} />
               </div>
             )}
           </div>

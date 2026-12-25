@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import api from "../services/api";
 import { UserCheck, Plus, Edit2, Search, Target, Award, Calendar, ChevronRight } from "lucide-react";
 import Toast from "../components/Toast";
+import { getLocalMonthString } from "../utils/format";
 
 const Salesmen = () => {
   const [salesmen, setSalesmen] = useState([]);
@@ -29,14 +30,14 @@ const Salesmen = () => {
   const [targetSubmitting, setTargetSubmitting] = useState(false);
   const [targetSalesman, setTargetSalesman] = useState(null);
   const [targetForm, setTargetForm] = useState({
-    month: new Date().toISOString().substring(0, 7), // YYYY-MM
+    month: getLocalMonthString(), // YYYY-MM
     targetAmount: "",
     description: ""
   });
 
   // Achievement View
   const [viewingAchievementSalesman, setViewingAchievementSalesman] = useState(null);
-  const [achievementMonth, setAchievementMonth] = useState(new Date().toISOString().substring(0, 7));
+  const [achievementMonth, setAchievementMonth] = useState(() => getLocalMonthString());
   const [achievementData, setAchievementData] = useState(null);
   const [achievementLoading, setAchievementLoading] = useState(false);
 
@@ -151,7 +152,7 @@ const Salesmen = () => {
   const openTargetModal = (salesmanItem) => {
     setTargetSalesman(salesmanItem);
     setTargetForm({
-      month: new Date().toISOString().substring(0, 7),
+      month: getLocalMonthString(),
       targetAmount: "",
       description: ""
     });

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import api from "../services/api";
 import { TrendingDown, Plus, Search, Calendar, Landmark, Receipt, Edit2, Trash2, Tag, Check } from "lucide-react";
 import Toast from "../components/Toast";
+import { getLocalDateString } from "../utils/format";
 
 const Expenses = () => {
   const [activeSubTab, setActiveSubTab] = useState("expenses"); // "expenses" | "categories"
@@ -19,7 +20,7 @@ const Expenses = () => {
     categoryId: "",
     amount: "",
     description: "",
-    expenseDate: new Date().toISOString().substring(0, 10),
+    expenseDate: getLocalDateString(),
   });
 
   // Pagination for Expenses
@@ -84,7 +85,7 @@ const Expenses = () => {
         categoryId: expense.categoryId.toString(),
         amount: expense.amount.toString(),
         description: expense.description || "",
-        expenseDate: new Date(expense.expenseDate).toISOString().substring(0, 10),
+        expenseDate: getLocalDateString(expense.expenseDate),
       });
     } else {
       setSelectedExpense(null);
@@ -92,7 +93,7 @@ const Expenses = () => {
         categoryId: activeCats[0]?.id.toString() || "",
         amount: "",
         description: "",
-        expenseDate: new Date().toISOString().substring(0, 10),
+        expenseDate: getLocalDateString(),
       });
     }
     setIsModalOpen(true);

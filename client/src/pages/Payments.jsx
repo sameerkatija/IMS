@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import api from "../services/api";
 import { CreditCard, Plus, Calendar, Search, ArrowRightLeft, DollarSign, Zap } from "lucide-react";
 import Toast from "../components/Toast";
+import { getLocalDateString } from "../utils/format";
 
 const Payments = () => {
   const [activeTab, setActiveTab] = useState("customers");
@@ -24,7 +25,7 @@ const Payments = () => {
     amount: "",
     isCreditApplied: false,
     description: "",
-    paymentDate: new Date().toISOString().substring(0, 10)
+    paymentDate: getLocalDateString()
   });
 
   // Post-Creation Allocation Modal state
@@ -46,7 +47,7 @@ const Payments = () => {
     customerId: "",
     amount: "",
     description: "",
-    refundDate: new Date().toISOString().substring(0, 10)
+    refundDate: getLocalDateString()
   });
 
   // Apply Store Credit → Invoice modal state (Customer side)
@@ -79,7 +80,7 @@ const Payments = () => {
     amount: "",
     isCreditApplied: false,
     description: "",
-    paymentDate: new Date().toISOString().substring(0, 10)
+    paymentDate: getLocalDateString()
   });
 
   const fetchCustomersAndSuppliers = async () => {
@@ -271,7 +272,7 @@ const Payments = () => {
         fetchCustomerPayments();
         fetchCustomersAndSuppliers(); // sync balances
         setIsCustPaymentModalOpen(false);
-        setCustForm({ customerId: "", invoiceId: "", amount: "", isCreditApplied: false, description: "", paymentDate: new Date().toISOString().substring(0, 10) });
+        setCustForm({ customerId: "", invoiceId: "", amount: "", isCreditApplied: false, description: "", paymentDate: getLocalDateString() });
         setAllocations({});
       }
     } catch (err) {
@@ -441,7 +442,7 @@ const Payments = () => {
         fetchCustomerPayments();
         fetchCustomersAndSuppliers();
         setIsRefundModalOpen(false);
-        setRefundForm({ customerId: "", amount: "", description: "", refundDate: new Date().toISOString().substring(0, 10) });
+        setRefundForm({ customerId: "", amount: "", description: "", refundDate: getLocalDateString() });
         setFreshRefundBalance(null);
       }
     } catch (err) {
@@ -620,7 +621,7 @@ const Payments = () => {
         fetchSupplierPayments();
         fetchCustomersAndSuppliers(); // sync balances
         setIsSuppPaymentModalOpen(false);
-        setSuppForm({ supplierId: "", purchaseId: "", amount: "", isCreditApplied: false, description: "", paymentDate: new Date().toISOString().substring(0, 10) });
+        setSuppForm({ supplierId: "", purchaseId: "", amount: "", isCreditApplied: false, description: "", paymentDate: getLocalDateString() });
         setSuppAllocations({});
       }
     } catch (err) {
